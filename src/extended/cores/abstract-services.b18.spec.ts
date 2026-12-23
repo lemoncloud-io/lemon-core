@@ -13,6 +13,7 @@ import { createServer, IncomingHttpHeaders } from 'node:http';
 import { AddressInfo } from 'node:net';
 import { NextContext, CoreModel } from 'lemon-model';
 import { DynamoScanService } from '../../cores/';
+import $conf from '../../cores/config/';
 import { AbstractOS2Instance } from '../abstract-service';
 import { MyCoreManager, MyCoreService, MyCoreProxy, MyManagerProxy } from './abstract-services';
 import { OS2FGACManager, OS2Instance, OS2Service, _OS2 } from './abstract-services';
@@ -95,7 +96,7 @@ const os2 = (answer: Parameters<typeof fakeProxy>[0], autocompleteFields?: strin
     return { $os2, fake };
 };
 
-const ENV_KEYS = ['MY_DYNAMO_TABLE', 'OS2_JWT_TOKEN', 'OS2_MESSAGE'];
+const ENV_KEYS = ['MY_DYNAMO_TABLE', 'OS2_JWT_TOKEN', 'OS2_MESSAGE', 'OS2_SIGNATURE'];
 const $env: Record<string, string> = ENV_KEYS.reduce((M, k) => ({ ...M, [k]: process.env[k] }), {});
 
 describe('abstract-services B18', () => {
@@ -187,15 +188,19 @@ describe('abstract-services B18', () => {
         const _auth = async (env: Record<string, string>) => {
             delete process.env.OS2_JWT_TOKEN;
             delete process.env.OS2_MESSAGE;
+            delete process.env.OS2_SIGNATURE;
             Object.assign(process.env, env);
             await new OS2FGACManager({ endpoint, indexName: 'i' }).doFgacSave({ index: 'i', id: 'a', body: { x: 1 } });
             return seen[seen.length - 1].authorization;
         };
+        await $conf.config.init(); // `OS2_SIGNATURE` is read via config-service.
         try {
             expect(await _auth({})).toBeUndefined();
             expect(await _auth({ OS2_JWT_TOKEN: 'a.b.c' })).toEqual('Bearer a.b.c');
             expect(await _auth({ OS2_MESSAGE: 'a.b' })).toEqual('Bearer a.b.undefined'); // half-set: unchanged
-            expect(seen.map(h => h['x-amz-date'])).toEqual([undefined, undefined, undefined]); // no sig-v4 signing
+            expect(await _auth({ OS2_SIGNATURE: 'c' })).toEqual('Bearer .c'); // half-set: unchanged
+            expect(await _auth({ OS2_MESSAGE: 'a.b', OS2_SIGNATURE: 'c' })).toEqual('Bearer a.b.c');
+            expect(seen.filter(h => h['x-amz-date'])).toEqual([]); // no sig-v4 signing
         } finally {
             server.close();
         }
