@@ -9,6 +9,8 @@
  * @copyright   (C) 2026 LemonCloud Co Ltd. - All Rights Reserved.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { createServer, IncomingHttpHeaders } from 'node:http';
+import { AddressInfo } from 'node:net';
 import { NextContext, CoreModel } from 'lemon-model';
 import { DynamoScanService } from '../../cores/';
 import { AbstractOS2Instance } from '../abstract-service';
@@ -172,6 +174,31 @@ describe('abstract-services B18', () => {
         expect(fake.calls[fake.calls.length - 1].body).toEqual({ p: 1 });
         expect((await fgac.doFgacCloseIndex('i')).path2).toEqual('_close');
         expect((await fgac.doFgacOpenIndex('i')).path2).toEqual('_open');
+    });
+
+    it('#2053 OS2FGACManager sends `Authorization` only with a token setting', async () => {
+        const seen: IncomingHttpHeaders[] = [];
+        const server = createServer((req, res) => {
+            seen.push(req.headers);
+            res.setHeader('content-type', 'application/json').end('{}');
+        });
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+        const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        const _auth = async (env: Record<string, string>) => {
+            delete process.env.OS2_JWT_TOKEN;
+            delete process.env.OS2_MESSAGE;
+            Object.assign(process.env, env);
+            await new OS2FGACManager({ endpoint, indexName: 'i' }).doFgacSave({ index: 'i', id: 'a', body: { x: 1 } });
+            return seen[seen.length - 1].authorization;
+        };
+        try {
+            expect(await _auth({})).toBeUndefined();
+            expect(await _auth({ OS2_JWT_TOKEN: 'a.b.c' })).toEqual('Bearer a.b.c');
+            expect(await _auth({ OS2_MESSAGE: 'a.b' })).toEqual('Bearer a.b.undefined'); // half-set: unchanged
+            expect(seen.map(h => h['x-amz-date'])).toEqual([undefined, undefined, undefined]); // no sig-v4 signing
+        } finally {
+            server.close();
+        }
     });
 
     it('B18 OS2Service save/push/read/delete/update/search via FGAC', async () => {
