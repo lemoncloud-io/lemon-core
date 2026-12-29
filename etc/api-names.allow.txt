@@ -59,3 +59,6 @@
 +GetMultiOptions
 # #207 follow-up: a failed read in the map of `getMulti$({ throwable: false })` (docs/v5/getmulti-options.md)
 +GetMultiFailure
+# #1194: test helpers for key presence, `expectKeys()` / `keysOf()` (`src/common/test-helper.ts`, since 5.0.29)
++expectKeys
++keysOf
