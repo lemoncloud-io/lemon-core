@@ -185,14 +185,18 @@ describe('abstract-services B18', () => {
         });
         await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
         const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-        const _auth = async (env: Record<string, string>) => {
+        const _clear = () => {
             delete process.env.OS2_JWT_TOKEN;
             delete process.env.OS2_MESSAGE;
             delete process.env.OS2_SIGNATURE;
+        };
+        const _auth = async (env: Record<string, string>) => {
+            _clear();
             Object.assign(process.env, env);
             await new OS2FGACManager({ endpoint, indexName: 'i' }).doFgacSave({ index: 'i', id: 'a', body: { x: 1 } });
             return seen[seen.length - 1].authorization;
         };
+        _clear(); // `init()` copies env, so a shell `OS2_SIGNATURE` must be gone before it.
         await $conf.config.init(); // `OS2_SIGNATURE` is read via config-service.
         try {
             expect(await _auth({})).toBeUndefined();
