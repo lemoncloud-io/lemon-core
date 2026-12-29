@@ -315,6 +315,8 @@ Why no version detection: an OpenSearch cluster in compatibility mode answers `G
 
 In v4 they were read at import, before config init, so they were always `undefined` and no `Authorization` header was sent. **If your config defines `OS2_MASTER_*`, v5 now sends them.** If it does not, nothing changes (the master paths answer `401` as before). The FGAC data path (CRUD and search through `OS2Service`) does not use the client and is unchanged.
 
+**OpenSearch with FGAC off**: leave `OS2_JWT_TOKEN`, `OS2_MESSAGE` and `OS2_SIGNATURE` unset. The data path then sends no `Authorization` header (after 5.0.30; up to 5.0.30 it sent `Bearer .undefined` → 403).
+
 ### 7.6 `$ERROR` messages are unchanged
 
 `$ERROR.asError()` now reads the error type from `meta.body.error.type` (present with both clients) instead of the client's error message, so the messages keep the v4 form:

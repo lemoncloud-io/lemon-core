@@ -2378,7 +2378,6 @@ export class OS2FGACManager {
 
         if (!this._fgacProxy) {
             const endpoint = this.options.endpoint;
-            const host = endpoint.split('://')[1];
             const $config = $engine.module('config');
 
             const OS2_JWT_TOKEN = $U.env('OS2_JWT_TOKEN', '');
@@ -2386,22 +2385,15 @@ export class OS2FGACManager {
             const signature = ($config as ConfigModule)?.config?.get('OS2_SIGNATURE') as string;
 
             const jwtToken = OS2_JWT_TOKEN !== '' ? OS2_JWT_TOKEN : `${message}.${signature}`; // if OS2_JWT_TOKEN is provided, use it
-
-            const sigConfig = {
-                accessKey: '**',
-                secretKey: '**',
-                region: 'ap-northeast-2',
-                serviceName: 'es',
-                host,
-            };
-            _log(NS, `> sigConfig =`, $U.json({ ...sigConfig, secretKey: `${sigConfig?.secretKey ? '***' : ''}` }));
+            //* no token setting => send no credential.
+            const hasToken = !!(OS2_JWT_TOKEN || message || signature);
 
             const headers: APIHeaders = {
-                Authorization: `Bearer ${jwtToken}`,
+                ...(hasToken ? { Authorization: `Bearer ${jwtToken}` } : {}),
                 'Content-Type': 'application/json',
             };
 
-            this._fgacProxy = createSigV4Proxy('fgac', endpoint, sigConfig, { headers });
+            this._fgacProxy = createSigV4Proxy('fgac', endpoint, undefined, { headers });
         }
 
         return this._fgacProxy;
