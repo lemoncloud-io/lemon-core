@@ -116,7 +116,8 @@ Config (JSON, placeholders):
 `routes` (path / `httpMethod` / `authorizationType` `NONE`|`AWS_IAM` / `cors`; a public `GET /` is required) and
 may set `policy` (`kmsKeyArn`, `kmsDecryptKeyArn`, `kmsEncryptKeyArn`, `identityPoolId`, `bucket`, `snsPushEndpoints`). Optional in
 both modes: `expect` (exact expected `GET /` payload), `requestTimeoutMs`, `pollIntervalMs`, `maxPolls`,
-`routeDelayMs`, `websocket` (§ WebSocket API), `restApi` (§ REST API endpoint type). Unknown keys are rejected.
+`routeDelayMs`, `websocket` (§ WebSocket API), `restApi` (§ REST API endpoint type), `vpc` (§ VPC). Unknown keys are
+rejected.
 
 Safety model:
 
@@ -197,6 +198,38 @@ ownership with an `EDGE` API sets the optional top-level key `restApi`:
 -   Without the block, the plan, the tool calls and the receipt are byte-identical to before (spec-locked by the
     pre-B47 snapshot digests). With `"REGIONAL"` written out, the tool calls are the same and the receipt differs only
     by the plan it embeds.
+
+### VPC
+
+Bootstrap creates every function outside a VPC, and the role it asserts has no network-interface actions. A service
+that runs in a VPC sets the optional top-level key `vpc`:
+
+```json
+{
+    "vpc": {
+        "subnetIds": ["subnet-0123456789abcdef0", "subnet-0fedcba9876543210"],
+        "securityGroupIds": ["sg-0123456789abcdef0"]
+    }
+}
+```
+
+-   `subnetIds` (1–16) and `securityGroupIds` (1–5) are both required, each id once. Unknown keys and malformed ids
+    are `INVALID_INPUT` (both modes). The ids belong to one account and stage, so each stage config has its own.
+-   Bootstrap: `resolve-policy@1` gets `vpcNetworkInterfaces: true` (also with `websocketApiId`), so the one role
+    carries the `VpcNetworkInterfaces` statement, and every `ensure-function@1` input gets `vpc`. The plan gains
+    `configuration.vpc`, `configuration.policy.vpcNetworkInterfaces` and the step text `functions ×2 in VPC + …`.
+-   The deploy service must support VPC functions: a policy without the `VpcNetworkInterfaces` statement stops as
+    `POLICY_MISSING` before begin.
+-   A live function keeps its VPC; this tool does not switch it. With the block, a live function in another VPC, or
+    outside one, stops as `VPC_MISMATCH` at the preflight (before begin, nothing written; the order of the ids does
+    not matter). Without the block the `vpc` input is not sent, so the deploy service keeps the live VPC.
+-   A service adopted with VPC functions sets the ids it already runs with. Its role carries the
+    `VpcNetworkInterfaces` statement, and a bootstrap run without the block is refused by `ensure-role@1`
+    (`400 INVALID - … would DROP live Sid(s)`) after begin; the round is aborted and the role is unchanged.
+-   Code mode: accepted and ignored (the live VPC and role of each function are kept); plan, calls and receipt are
+    unchanged.
+-   Without the block, the plan, the tool calls and the receipt are byte-identical to before (spec-locked by the
+    pre-B47 snapshot digests).
 
 ## `lemon-lambda-deploy-dev`
 

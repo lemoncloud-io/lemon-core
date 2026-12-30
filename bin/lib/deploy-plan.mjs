@@ -79,6 +79,8 @@ export function validateConfig(raw) {
             'websocket',
             //* v5 T47-12: the optional REST API block (`endpointType`; absent = `REGIONAL`).
             'restApi',
+            //* v5 VPC: the optional VPC block (subnets + security groups of every function).
+            'vpc',
         ],
         'config keys',
     );
@@ -144,6 +146,8 @@ export function validateConfig(raw) {
     }
     //* v5 T47-12: both modes take the block (code mode never calls the REST API tool, so it is unused there).
     if (c.restApi !== undefined) c.restApi = validateRestApi(c.restApi);
+    //* v5 VPC: both modes take the block (code mode keeps the live VPC of each function, so it is unused there).
+    if (c.vpc !== undefined) c.vpc = validateVpc(c.vpc);
     if (c.mode === 'bootstrap') {
         if (typeof c.environmentFile !== 'string' || !c.environmentFile) invalid('environmentFile');
         if (typeof c.deletionProtection !== 'boolean') invalid('deletionProtection');
@@ -221,6 +225,25 @@ export function validateRestApi(raw) {
     if (!REST_ENDPOINT_TYPES.includes(raw.endpointType)) invalid('restApi.endpointType');
     return { endpointType: raw.endpointType };
 }
+//* v5 VPC: the Lambda limits of one function's VPC config.
+export const VPC_MAX_SUBNETS = 16;
+export const VPC_MAX_SECURITY_GROUPS = 5;
+//* v5 VPC: the `vpc` block — both lists are required, each id once (the `ensure-function@1` `vpc` input).
+export function validateVpc(raw) {
+    keysOnly(raw, ['subnetIds', 'securityGroupIds'], 'vpc');
+    const list = (field, re, max) => {
+        const ids = raw[field];
+        if (!Array.isArray(ids) || !ids.length || ids.length > max || new Set(ids).size !== ids.length)
+            invalid(`vpc.${field}`);
+        return ids.map(id => token(id, re, `vpc.${field}`));
+    };
+    return {
+        subnetIds: list('subnetIds', /^subnet-[0-9a-f]{8,17}$/, VPC_MAX_SUBNETS),
+        securityGroupIds: list('securityGroupIds', /^sg-[0-9a-f]{8,17}$/, VPC_MAX_SECURITY_GROUPS),
+    };
+}
+//* v5 VPC: the VPC a deployment applies — bootstrap only (code mode keeps the live VPC of each function).
+export const vpcOf = c => (c.mode === 'bootstrap' ? c.vpc : undefined);
 //* v5 B47: the default route selection expression of a WebSocket API (the sls `websocketApiRouteSelectionExpression`).
 export const WEBSOCKET_ROUTE_SELECTION = '$request.body.action';
 //* v5 B47: the default `$connect` handshake budget of the stage probe, in ms (the stage tool's default).
@@ -363,6 +386,8 @@ export function deploymentPlan({ config: c, environment, artifact: a }) {
     const ws = c.mode === 'bootstrap' && hasWebsocket(c) ? c.websocket : undefined;
     //* v5 T47-12: the REST step names a configured endpoint type (the step text is unchanged without it).
     const restType = c.restApi ? ` (${c.restApi.endpointType})` : '';
+    //* v5 VPC: the VPC parts of a bootstrap plan (empty for a config without `vpc`).
+    const vpc = vpcOf(c);
     const components = componentsOf(c);
     const n = components.length;
     return {
@@ -419,7 +444,12 @@ export function deploymentPlan({ config: c, environment, artifact: a }) {
         ...(c.mode === 'bootstrap'
             ? {
                   configuration: {
-                      policy: { profile: DEPLOY.policyProfile, ...c.policy },
+                      //* v5 VPC: the network-interface statement is asked for with `vpc` (not a `policy` key).
+                      policy: {
+                          profile: DEPLOY.policyProfile,
+                          ...c.policy,
+                          ...(vpc ? { vpcNetworkInterfaces: true } : {}),
+                      },
                       table: { ...TABLE_SHAPE, deletionProtection: c.deletionProtection },
                       queue: { attributes: QUEUE_ATTRIBUTES },
                       //* v5 B47: one entry per component (`socket` third with `websocket`).
@@ -438,6 +468,8 @@ export function deploymentPlan({ config: c, environment, artifact: a }) {
                       ...(ws ? { websocket: ws } : {}),
                       //* v5 T47-12: the REST API block only when configured (absent = `REGIONAL`, plan unchanged).
                       ...(c.restApi ? { restApi: c.restApi } : {}),
+                      //* v5 VPC: the VPC block only when configured (absent = outside a VPC, plan unchanged).
+                      ...(vpc ? { vpc } : {}),
                   },
               }
             : {
@@ -459,7 +491,7 @@ export function deploymentPlan({ config: c, environment, artifact: a }) {
                       ws ? 'WebSocket API → resolve-policy(websocketApiId) → ensure-role' : 'ensure-role',
                       'table / queue / topic',
                       `log groups ×${n}`,
-                      `functions ×${n} + verification`,
+                      `functions ×${n}${vpc ? ' in VPC' : ''} + verification`,
                       'SNS / DynamoDB stream / SQS mappings',
                       'disabled schedule',
                       `REST API${restType} / ${c.routes.length} sequential routes / stage probe`,
@@ -476,6 +508,8 @@ export function deploymentPlan({ config: c, environment, artifact: a }) {
             ...(c.expect === undefined
                 ? ['Function invoke-ok does not prove an application HTTP 200; no exact expected payload supplied.']
                 : []),
+            //* v5 VPC: the VPC of a live function is kept (a differing `vpc` stops at the preflight).
+            ...(vpc ? ['A live function in another VPC, or outside one, stops before begin; no VPC is switched.'] : []),
             //* v5 B47: the WebSocket probe is a handshake only (an echo needs the service's own action).
             ...(ws ? ['WebSocket stage probe proves the $connect handshake only; no message round trip is sent.'] : []),
         ],

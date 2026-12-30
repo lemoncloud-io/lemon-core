@@ -14,6 +14,8 @@ import {
     hasWebsocket,
     //* v5 T47-12: the REST endpoint type used without a `restApi` block.
     REST_ENDPOINT_TYPE_DEFAULT,
+    //* v5 VPC: the VPC a bootstrap applies (undefined in code mode).
+    vpcOf,
 } from './deploy-plan.mjs';
 import { createReceipt } from './deploy-receipt.mjs';
 import { sha256 } from './pack-zip.mjs';
@@ -256,6 +258,23 @@ export function assertWebsocketPolicy(statements, base, c, apiId) {
     // the other statements must be exactly the pre-begin policy (the extra input changes nothing else).
     if (JSON.stringify(statements.filter(s => s !== extra[0])) !== JSON.stringify(base))
         fail('TARGET_MISMATCH', 'WebSocket policy changed statements other than the connection statement.', true);
+}
+//* v5 VPC: the Sid of the statement `resolve-policy` adds for `vpcNetworkInterfaces`.
+export const VPC_POLICY_SID = 'VpcNetworkInterfaces';
+//* v5 VPC: a deploy service without VPC support returns no such statement (stop before begin).
+export function assertVpcPolicy(statements) {
+    if (statements.filter(s => s.Sid === VPC_POLICY_SID).length !== 1)
+        fail(
+            'POLICY_MISSING',
+            'resolve-policy returned no VpcNetworkInterfaces statement; the deploy service lacks VPC support.',
+        );
+}
+//* v5 VPC: a live function must already run in the configured VPC, in any order (the deploy service refuses a
+//  switch only after the role is written, so stop before begin).
+export function assertVpcMatch(found, vpc) {
+    const text = v => JSON.stringify([[...(v?.subnetIds ?? [])].sort(), [...(v?.securityGroupIds ?? [])].sort()]);
+    if (text(found?.vpc) !== text(vpc))
+        fail('VPC_MISMATCH', 'Existing function runs in another VPC, or outside one; the VPC is not switched.');
 }
 function assertFunction(found, name, deployment) {
     const c = deployment.config;
@@ -608,18 +627,23 @@ export async function runDeployment(
                 'NAMES_MISSING',
                 'resolve-names returned no websocketApiName; the deploy service lacks the WebSocket tools.',
             );
+        //* v5 VPC: a bootstrap `vpc` asks for the network-interface statement (older servers lack it).
+        const vpc = vpcOf(c);
         const policy = await call('policy', `${DEPLOY.toolNamespace}.resolve-policy@1`, {
             ...base,
             profile: DEPLOY.policyProfile,
             ...c.policy,
+            ...(vpc ? { vpcNetworkInterfaces: true } : {}),
         });
         assertPolicy(policy.statements, c);
+        if (vpc) assertVpcPolicy(policy.statements);
         const existing = [];
         for (const f of targets) {
             const got = await record('function-preflight', 'lambda:GetFunctionConfiguration/ListTags', 'READ', s =>
                 client.readFunction(f.functionName, { signal: s }),
             );
             assertFunction(got.result, f.functionName, deployment);
+            if (vpc && got.result) assertVpcMatch(got.result, vpc);
             existing.push(got.result);
             got.step.status = 'succeeded';
             got.step.exists = Boolean(got.result);
@@ -728,6 +752,8 @@ export async function runDeployment(
                     ...base,
                     profile: DEPLOY.policyProfile,
                     ...c.policy,
+                    //* v5 VPC: the same input as the first policy, so only the connection statement differs.
+                    ...(vpc ? { vpcNetworkInterfaces: true } : {}),
                     websocketApiId: websocketApi.apiId,
                 });
                 assertWebsocketPolicy(wsPolicy.statements, policy.statements, c, websocketApi.apiId);
@@ -788,6 +814,8 @@ export async function runDeployment(
                     handler: a.handler,
                     runtime: 'nodejs24.x',
                     ...shapes[i],
+                    //* v5 VPC: every function of the service runs in the configured VPC.
+                    ...(vpc ? { vpc } : {}),
                     environment,
                     environmentMode: 'merge',
                     ...verify,
