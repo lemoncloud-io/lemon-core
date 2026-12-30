@@ -269,11 +269,15 @@ export function assertVpcPolicy(statements) {
             'resolve-policy returned no VpcNetworkInterfaces statement; the deploy service lacks VPC support.',
         );
 }
+//* v5 VPC: the function runs in exactly the configured subnets and security groups, in any order.
+const sameVpc = (found, vpc) => {
+    const text = v => JSON.stringify([[...(v?.subnetIds ?? [])].sort(), [...(v?.securityGroupIds ?? [])].sort()]);
+    return text(found?.vpc) === text(vpc);
+};
 //* v5 VPC: a live function must already run in the configured VPC, in any order (the deploy service refuses a
 //  switch only after the role is written, so stop before begin).
 export function assertVpcMatch(found, vpc) {
-    const text = v => JSON.stringify([[...(v?.subnetIds ?? [])].sort(), [...(v?.securityGroupIds ?? [])].sort()]);
-    if (text(found?.vpc) !== text(vpc))
+    if (!sameVpc(found, vpc))
         fail('VPC_MISMATCH', 'Existing function runs in another VPC, or outside one; the VPC is not switched.');
 }
 function assertFunction(found, name, deployment) {
@@ -569,6 +573,52 @@ export async function runDeployment(
             method = 'GET';
         }
     };
+    //* v5 VPC: wait until the function a cut request created is `Active` in the configured VPC (5 minutes at most).
+    const settleVpcFunction = async (name, functionName, vpc) => {
+        const step = {
+            index: state.steps.length + 1,
+            name: `${name}-wait`,
+            tool: 'lambda:GetFunctionConfiguration/ListTags',
+            method: 'READ',
+            status: 'in-flight',
+            startedAt: new Date(now()).toISOString(),
+            deployId,
+            polls: 0,
+        };
+        state.steps.push(step);
+        await receipt.save();
+        const until = now() + 5 * 60 * 1000;
+        let found;
+        for (;;) {
+            await pause(c.pollIntervalMs);
+            // one more read and the request sent again must start inside the wait and the round deadline.
+            if (signal?.aborted || now() + c.requestTimeoutMs > Math.min(until, deadline)) break;
+            // a read that fails is asked again; only an answer other than `Pending` ends the wait.
+            found = await bounded(s => client.readFunction(functionName, { signal: s })).catch(() => ({
+                state: 'Pending',
+            }));
+            step.polls++;
+            if (found?.state !== 'Pending') break;
+        }
+        const settled = found?.state === 'Active' && sameVpc(found, vpc);
+        step.status = settled ? 'succeeded' : 'unknown';
+        step.durationMs = Math.max(0, now() - Date.parse(step.startedAt));
+        await receipt.save();
+        return settled;
+    };
+    //* v5 VPC: the first function of a new subnet / security-group pair outlives one request (the deploy service
+    //  answers within 30 s); wait for the function, then send the same input once more. Only for a function this
+    //  run creates: a live one may still be taking the update of the cut request.
+    const createVpcFunction = async (name, input) => {
+        try {
+            return await call(name, 'aws.lambda.ensure-function@1', input);
+        } catch (error) {
+            if (!['RESPONSE_UNKNOWN', 'REQUEST_UNKNOWN', 'TRANSPORT_UNKNOWN'].includes(error.code)) throw error;
+            state.steps.at(-1).retried = 'vpc-pending';
+            if (!(await settleVpcFunction(name, input.functionName, input.vpc))) throw error;
+            return call(name, 'aws.lambda.ensure-function@1', input);
+        }
+    };
     const checkOwnArn = (arn, service, resourcePrefix = '') => {
         identifier(arn, `${service} ARN`);
         if (
@@ -805,7 +855,8 @@ export async function runDeployment(
             //* v5 B47: every configured function (`socket-function` third, 512 MB / 300 s).
             const shapes = functionShapesOf(c);
             for (const [i, f] of targets.entries()) {
-                const out = await call(`${components[i]}-function`, 'aws.lambda.ensure-function@1', {
+                const name = `${components[i]}-function`;
+                const input = {
                     project: c.project,
                     ...(i ? { component: components[i] } : {}),
                     functionName: f.functionName,
@@ -819,7 +870,11 @@ export async function runDeployment(
                     environment,
                     environmentMode: 'merge',
                     ...verify,
-                });
+                };
+                const out =
+                    vpc && !existing[i]
+                        ? await createVpcFunction(name, input)
+                        : await call(name, 'aws.lambda.ensure-function@1', input);
                 checkOwnArn(out.functionArn, 'lambda', `function:${f.functionName}`);
                 functions.push(out);
             }

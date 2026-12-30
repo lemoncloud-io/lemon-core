@@ -2207,3 +2207,119 @@ test('VPC a malformed vpc block is INVALID_INPUT in both modes', () => {
     assert.deepEqual(c.vpc, full);
     assert.notEqual(c.vpc.subnetIds, full.subnetIds);
 });
+//* v5 VPC: the answer of a request that outlived the deploy service (API Gateway cuts it; the envelope is unknown).
+const cutRequest = () => ({ http: 504, result: { message: 'Endpoint request timed out' } });
+//* v5 VPC: a deploy service whose first `ensure-function` request is cut, and the function Lambda then reports.
+const cutClient = (d, live) => {
+    let cuts = 0,
+        reads = 0;
+    return fakeClient(d, {
+        hook: r => (r.tool === 'aws.lambda.ensure-function@1' && !cuts++ ? cutRequest() : undefined),
+        // the two preflight reads find no function; every later read is the function the cut request created.
+        readHook: found => (reads++ < 2 ? null : live(found, reads - 2)),
+    });
+};
+const functionCalls = client => client.calls.filter(x => x.tool === 'aws.lambda.ensure-function@1');
+test('VPC a function request cut while the first function is Pending waits, then sends the same input once more', async t => {
+    const f = await fixture(t, 'bootstrap', { vpc: VPC });
+    const client = cutClient(f.deployment, (found, n) => ({ ...found, vpc: VPC, state: n < 3 ? 'Pending' : 'Active' }));
+    const sleeps = [];
+    const result = await execute(f, client, { sleep: async ms => sleeps.push(ms) });
+    assert.equal(result.status, 'completed');
+    const calls = functionCalls(client);
+    assert.deepEqual(
+        calls.map(x => x.input.functionName),
+        ['lemon-templates-api-dev-lambda', 'lemon-templates-api-dev-lambda', 'lemon-templates-api-dev-backend'],
+    );
+    assert.deepEqual(calls[1].input, calls[0].input);
+    assert.deepEqual(sleeps.slice(0, 3), [2000, 2000, 2000]);
+    const receipt = JSON.parse(await readFile(result.receipt, 'utf8'));
+    const steps = receipt.steps.filter(s => s.name.startsWith('lambda-function'));
+    assert.deepEqual(
+        steps.map(s => [s.name, s.status, s.retried, s.polls]),
+        [
+            ['lambda-function', 'unknown', 'vpc-pending', undefined],
+            ['lambda-function-wait', 'succeeded', undefined, 3],
+            ['lambda-function', 'succeeded', undefined, undefined],
+        ],
+    );
+    assert.equal(receipt.status, 'completed');
+    // a read that fails during the wait is asked again.
+    const g = await fixture(t, 'bootstrap', { vpc: VPC });
+    const flaky = cutClient(g.deployment, (found, n) => {
+        if (n === 2) throw Error('read failed');
+        return { ...found, vpc: VPC, state: n < 4 ? 'Pending' : 'Active' };
+    });
+    assert.equal((await execute(g, flaky)).status, 'completed');
+    assert.equal(functionCalls(flaky).length, 3);
+});
+test('VPC a function still Pending after five minutes keeps the unknown outcome and leaves the round open', async t => {
+    const f = await fixture(t, 'bootstrap', { vpc: VPC });
+    const client = cutClient(f.deployment, found => ({ ...found, vpc: VPC, state: 'Pending' }));
+    const clock = movableClock();
+    const { error, receipt } = await failedRun(f, client, 'RESPONSE_UNKNOWN', {
+        now: clock.now,
+        sleep: async ms => clock.jump(ms),
+    });
+    assert.equal(error.exitCode, 3);
+    assert.equal(functionCalls(client).length, 1);
+    assert.ok(!client.calls.some(x => x.tool === 'lemon.deploy.end@1'));
+    const wait = receipt.steps.find(s => s.name === 'lambda-function-wait');
+    assert.equal(wait.status, 'unknown');
+    // 5 minutes less one request (35 s), polled every 2 s.
+    assert.equal(wait.polls, 132);
+    assert.equal(receipt.status, 'unknown');
+});
+test('VPC a cut request is not sent again for a missing or Failed function, or one in another VPC', async t => {
+    for (const live of [
+        () => null,
+        found => ({ ...found, vpc: VPC, state: 'Failed' }),
+        found => ({ ...found, state: 'Active' }),
+        found => ({ ...found, vpc: { ...VPC, securityGroupIds: ['sg-0fedcba9876543210'] }, state: 'Active' }),
+    ]) {
+        const f = await fixture(t, 'bootstrap', { vpc: VPC });
+        const client = cutClient(f.deployment, live);
+        const { receipt } = await failedRun(f, client, 'RESPONSE_UNKNOWN');
+        assert.equal(functionCalls(client).length, 1);
+        assert.equal(client.reads.length, 3);
+        assert.equal(receipt.steps.find(s => s.name === 'lambda-function-wait').status, 'unknown');
+    }
+});
+test('VPC a cut request is not waited for without the vpc block, for a live function, nor in code mode', async t => {
+    const live = found => ({ ...found, vpc: VPC, state: 'Active' });
+    // a function that lived before the run may still be taking the update of the cut request.
+    const h = await fixture(t, 'bootstrap', { vpc: VPC });
+    let once = 0;
+    const lived = fakeClient(h.deployment, {
+        hook: r => (r.tool === 'aws.lambda.ensure-function@1' && !once++ ? cutRequest() : undefined),
+        readHook: live,
+    });
+    const known = await failedRun(h, lived, 'RESPONSE_UNKNOWN');
+    assert.equal(functionCalls(lived).length, 1);
+    assert.equal(lived.reads.length, 2);
+    assert.ok(!known.receipt.steps.some(s => s.name.endsWith('-wait') || s.retried));
+    // a known tool failure is not a cut request.
+    const k = await fixture(t, 'bootstrap', { vpc: VPC });
+    const failing = fakeClient(k.deployment, {
+        hook: r =>
+            r.tool === 'aws.lambda.ensure-function@1' ? failedTool(r.tool, 'role cannot be assumed') : undefined,
+        readHook: () => null,
+    });
+    await failedRun(k, failing, 'TOOL_FAILED');
+    assert.equal(functionCalls(failing).length, 1);
+    assert.equal(failing.reads.length, 2);
+    const f = await fixture(t, 'bootstrap');
+    const bare = cutClient(f.deployment, live);
+    const { receipt } = await failedRun(f, bare, 'RESPONSE_UNKNOWN');
+    assert.equal(functionCalls(bare).length, 1);
+    assert.equal(bare.reads.length, 2);
+    assert.ok(!receipt.steps.some(s => s.name.endsWith('-wait') || s.retried));
+    const g = await fixture(t, 'code', { vpc: VPC });
+    let cuts = 0;
+    const code = fakeClient(g.deployment, {
+        hook: r => (r.tool === 'aws.lambda.ensure-function@1' && !cuts++ ? cutRequest() : undefined),
+    });
+    await failedRun(g, code, 'RESPONSE_UNKNOWN');
+    assert.equal(functionCalls(code).length, 1);
+    assert.equal(code.reads.length, 2);
+});

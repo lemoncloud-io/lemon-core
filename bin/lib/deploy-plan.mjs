@@ -225,9 +225,6 @@ export function validateRestApi(raw) {
     if (!REST_ENDPOINT_TYPES.includes(raw.endpointType)) invalid('restApi.endpointType');
     return { endpointType: raw.endpointType };
 }
-//* v5 VPC: the Lambda limits of one function's VPC config.
-export const VPC_MAX_SUBNETS = 16;
-export const VPC_MAX_SECURITY_GROUPS = 5;
 //* v5 VPC: the `vpc` block — both lists are required, each id once (the `ensure-function@1` `vpc` input).
 export function validateVpc(raw) {
     keysOnly(raw, ['subnetIds', 'securityGroupIds'], 'vpc');
@@ -238,8 +235,8 @@ export function validateVpc(raw) {
         return ids.map(id => token(id, re, `vpc.${field}`));
     };
     return {
-        subnetIds: list('subnetIds', /^subnet-[0-9a-f]{8,17}$/, VPC_MAX_SUBNETS),
-        securityGroupIds: list('securityGroupIds', /^sg-[0-9a-f]{8,17}$/, VPC_MAX_SECURITY_GROUPS),
+        subnetIds: list('subnetIds', /^subnet-[0-9a-f]{8,17}$/, 16),
+        securityGroupIds: list('securityGroupIds', /^sg-[0-9a-f]{8,17}$/, 5),
     };
 }
 //* v5 VPC: the VPC a deployment applies — bootstrap only (code mode keeps the live VPC of each function).

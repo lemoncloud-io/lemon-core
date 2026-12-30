@@ -220,6 +220,13 @@ that runs in a VPC sets the optional top-level key `vpc`:
     `configuration.vpc`, `configuration.policy.vpcNetworkInterfaces` and the step text `functions ×2 in VPC + …`.
 -   The deploy service must support VPC functions: a policy without the `VpcNetworkInterfaces` statement stops as
     `POLICY_MISSING` before begin.
+-   The first function in a subnet / security-group pair that no function has used stays `Pending` for minutes, and
+    the deploy service answers within 30 s. When the `ensure-function@1` request of a function this run creates ends
+    unknown, bootstrap reads the function every `pollIntervalMs` (for 5 minutes less one `requestTimeoutMs`) and, once
+    it is `Active` in the configured VPC, sends the same input once more. A read that fails is asked again. The receipt keeps the cut step (`retried: "vpc-pending"`), one `<name>-wait` step (`polls`) and
+    the new step. A function that is missing, `Failed`, in another VPC or still `Pending` ends as before (exit `3`,
+    round left open): wait until the function is `Active`, close the round (`lemon.deploy.end@1` with
+    `status: "aborted"` and the receipt's `deployId`, or wait for the 30-minute lease) and run again.
 -   A live function keeps its VPC; this tool does not switch it. With the block, a live function in another VPC, or
     outside one, stops as `VPC_MISMATCH` at the preflight (before begin, nothing written; the order of the ids does
     not matter). Without the block the `vpc` input is not sent, so the deploy service keeps the live VPC.
