@@ -2224,7 +2224,11 @@ test('VPC a function request cut while the first function is Pending waits, then
     const f = await fixture(t, 'bootstrap', { vpc: VPC });
     const client = cutClient(f.deployment, (found, n) => ({ ...found, vpc: VPC, state: n < 3 ? 'Pending' : 'Active' }));
     const sleeps = [];
-    const result = await execute(f, client, { sleep: async ms => sleeps.push(ms) });
+    const clock = movableClock();
+    const result = await execute(f, client, {
+        now: clock.now,
+        sleep: async ms => (sleeps.push(ms), clock.jump(ms)),
+    });
     assert.equal(result.status, 'completed');
     const calls = functionCalls(client);
     assert.deepEqual(
@@ -2236,11 +2240,12 @@ test('VPC a function request cut while the first function is Pending waits, then
     const receipt = JSON.parse(await readFile(result.receipt, 'utf8'));
     const steps = receipt.steps.filter(s => s.name.startsWith('lambda-function'));
     assert.deepEqual(
-        steps.map(s => [s.name, s.status, s.retried, s.polls]),
+        steps.map(s => [s.name, s.status, s.retried, s.polls, s.functionState]),
         [
-            ['lambda-function', 'unknown', 'vpc-pending', undefined],
-            ['lambda-function-wait', 'succeeded', undefined, 3],
-            ['lambda-function', 'succeeded', undefined, undefined],
+            ['lambda-function', 'unknown', 'vpc-pending', undefined, undefined],
+            // `Active` at the third read (6 s); the cut request can run for 30 s, so the wait goes on until then.
+            ['lambda-function-wait', 'succeeded', undefined, 15, 'Active'],
+            ['lambda-function', 'succeeded', undefined, undefined, undefined],
         ],
     );
     assert.equal(receipt.status, 'completed');
@@ -2250,7 +2255,8 @@ test('VPC a function request cut while the first function is Pending waits, then
         if (n === 2) throw Error('read failed');
         return { ...found, vpc: VPC, state: n < 4 ? 'Pending' : 'Active' };
     });
-    assert.equal((await execute(g, flaky)).status, 'completed');
+    const later = movableClock();
+    assert.equal((await execute(g, flaky, { now: later.now, sleep: async ms => later.jump(ms) })).status, 'completed');
     assert.equal(functionCalls(flaky).length, 3);
 });
 test('VPC a function still Pending after five minutes keeps the unknown outcome and leaves the round open', async t => {
@@ -2268,21 +2274,32 @@ test('VPC a function still Pending after five minutes keeps the unknown outcome 
     assert.equal(wait.status, 'unknown');
     // 5 minutes less one request (35 s), polled every 2 s.
     assert.equal(wait.polls, 132);
+    assert.equal(wait.functionState, 'Pending');
     assert.equal(receipt.status, 'unknown');
 });
 test('VPC a cut request is not sent again for a missing or Failed function, or one in another VPC', async t => {
-    for (const live of [
-        () => null,
-        found => ({ ...found, vpc: VPC, state: 'Failed' }),
-        found => ({ ...found, state: 'Active' }),
-        found => ({ ...found, vpc: { ...VPC, securityGroupIds: ['sg-0fedcba9876543210'] }, state: 'Active' }),
+    for (const [live, functionState, reads] of [
+        [() => null, null, 3],
+        [found => ({ ...found, vpc: VPC, state: 'Failed' }), 'Failed', 3],
+        // `Active` is read until the cut request has ended (30 s, 15 reads), then compared with the config.
+        [found => ({ ...found, state: 'Active' }), 'Active', 17],
+        [
+            found => ({ ...found, vpc: { ...VPC, securityGroupIds: ['sg-0fedcba9876543210'] }, state: 'Active' }),
+            'Active',
+            17,
+        ],
     ]) {
         const f = await fixture(t, 'bootstrap', { vpc: VPC });
         const client = cutClient(f.deployment, live);
-        const { receipt } = await failedRun(f, client, 'RESPONSE_UNKNOWN');
+        const clock = movableClock();
+        const { receipt } = await failedRun(f, client, 'RESPONSE_UNKNOWN', {
+            now: clock.now,
+            sleep: async ms => clock.jump(ms),
+        });
         assert.equal(functionCalls(client).length, 1);
-        assert.equal(client.reads.length, 3);
-        assert.equal(receipt.steps.find(s => s.name === 'lambda-function-wait').status, 'unknown');
+        assert.equal(client.reads.length, reads);
+        const wait = receipt.steps.find(s => s.name === 'lambda-function-wait');
+        assert.deepEqual([wait.status, wait.functionState], ['unknown', functionState]);
     }
 });
 test('VPC a cut request is not waited for without the vpc block, for a live function, nor in code mode', async t => {

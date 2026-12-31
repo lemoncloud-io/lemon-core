@@ -223,16 +223,23 @@ that runs in a VPC sets the optional top-level key `vpc`:
 -   The first function in a subnet / security-group pair that no function has used stays `Pending` for minutes, and
     the deploy service answers within 30 s. When the `ensure-function@1` request of a function this run creates ends
     unknown, bootstrap reads the function every `pollIntervalMs` (for 5 minutes less one `requestTimeoutMs`) and, once
-    it is `Active` in the configured VPC, sends the same input once more. A read that fails is asked again. The receipt keeps the cut step (`retried: "vpc-pending"`), one `<name>-wait` step (`polls`) and
-    the new step. A function that is missing, `Failed`, in another VPC or still `Pending` ends as before (exit `3`,
-    round left open): wait until the function is `Active`, close the round (`lemon.deploy.end@1` with
-    `status: "aborted"` and the receipt's `deployId`, or wait for the 30-minute lease) and run again.
+    it is `Active` in the configured VPC, sends the same input once more. The second request is never sent in the
+    first 30 s of the wait: the cut request can still run in the deploy service. A read that fails is asked again.
+    The receipt keeps the cut step (`retried: "vpc-pending"`), one `<name>-wait` step (`polls`, and `functionState`,
+    the last state read) and the new step. A function that is missing, `Failed`, in another VPC or still `Pending`
+    ends as before (exit `3`, round left open). Recovery by `functionState`: `Pending` — wait until the function is
+    `Active`; `Failed` — delete the function (Lambda does not repair a function whose creation failed). Then close
+    the round (`lemon.deploy.end@1` with `status: "aborted"` and the receipt's `deployId`, or wait for the 30-minute
+    lease) and run again.
 -   A live function keeps its VPC; this tool does not switch it. With the block, a live function in another VPC, or
     outside one, stops as `VPC_MISMATCH` at the preflight (before begin, nothing written; the order of the ids does
     not matter). Without the block the `vpc` input is not sent, so the deploy service keeps the live VPC.
--   A service adopted with VPC functions sets the ids it already runs with. Its role carries the
-    `VpcNetworkInterfaces` statement, and a bootstrap run without the block is refused by `ensure-role@1`
-    (`400 INVALID - … would DROP live Sid(s)`) after begin; the round is aborted and the role is unchanged.
+-   A migrated (adopted) service is deployed in code mode, not with bootstrap. Bootstrap sends fixed values, so a run
+    on a migrated service sets every function back to 512 MB and 30 s / 300 s and the schedule back to `DISABLED`.
+    Without the block such a run is refused by `ensure-role@1` (`400 INVALID - … would DROP live Sid(s)`) after
+    begin (round aborted, role unchanged); with the block nothing refuses it.
+-   Lambda sets a VPC function that was not invoked for 14 days to `Inactive`. The preflight accepts `Active` only,
+    so both modes stop as `FUNCTION_MISMATCH`: invoke the function once, wait until it is `Active` and run again.
 -   Code mode: accepted and ignored (the live VPC and role of each function are kept); plan, calls and receipt are
     unchanged.
 -   Without the block, the plan, the tool calls and the receipt are byte-identical to before (spec-locked by the

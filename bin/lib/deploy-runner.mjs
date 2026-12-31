@@ -588,6 +588,8 @@ export async function runDeployment(
         state.steps.push(step);
         await receipt.save();
         const until = now() + 5 * 60 * 1000;
+        // the cut request can still run in the deploy service (30 s at most): no second request before it has ended.
+        const ended = now() + 30 * 1000;
         let found;
         for (;;) {
             await pause(c.pollIntervalMs);
@@ -598,10 +600,11 @@ export async function runDeployment(
                 state: 'Pending',
             }));
             step.polls++;
-            if (found?.state !== 'Pending') break;
+            if (found?.state !== 'Pending' && !(found?.state === 'Active' && now() < ended)) break;
         }
         const settled = found?.state === 'Active' && sameVpc(found, vpc);
         step.status = settled ? 'succeeded' : 'unknown';
+        step.functionState = found?.state ?? null;
         step.durationMs = Math.max(0, now() - Date.parse(step.startedAt));
         await receipt.save();
         return settled;
