@@ -237,7 +237,9 @@ that runs in a VPC sets the optional top-level key `vpc`:
 -   A migrated (adopted) service is deployed in code mode, not with bootstrap. Bootstrap sends fixed values, so a run
     on a migrated service sets every function back to 512 MB and 30 s / 300 s and the schedule back to `DISABLED`.
     Without the block such a run is refused by `ensure-role@1` (`400 INVALID - … would DROP live Sid(s)`) after
-    begin (round aborted, role unchanged); with the block nothing refuses it.
+    begin (round aborted, role unchanged). With the block, a live function whose memory size or timeout differs from
+    the fixed values stops as `FUNCTION_MISMATCH` at the preflight (before begin). The schedule is not read: a
+    migrated service that runs with exactly 512 MB and 30 s / 300 s is not stopped.
 -   Lambda sets a VPC function that was not invoked for 14 days to `Inactive`. The preflight accepts `Active` only,
     so both modes stop as `FUNCTION_MISMATCH`: invoke the function once, wait until it is `Active` and run again.
 -   Code mode: accepted and ignored (the live VPC and role of each function are kept); plan, calls and receipt are

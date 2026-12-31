@@ -226,6 +226,8 @@ function fakeClient(d, { hook, readHook, putStatus = 200, issueUpload = false, a
                 role: `arn:aws:iam::${c.account}:role/lemon-templates-lambda-role-dev`,
                 state: 'Active',
                 lastUpdateStatus: 'Successful',
+                memorySize: 512,
+                timeout: name.endsWith('-lambda') ? 30 : 300,
                 tags: { 'deploy-managed': 'true' },
             };
             return readHook ? readHook(found, name) : found;
@@ -2173,6 +2175,23 @@ test('VPC a live function in another VPC, or outside one, stops before begin; th
     const bare = fakeClient(g.deployment, { readHook: found => ({ ...found, vpc: same }) });
     assert.equal((await execute(g, bare)).status, 'completed');
     assert.ok(!/vpc/i.test(JSON.stringify(bare.calls.map(x => x.input ?? null))));
+});
+test('VPC a live function with another memory size or timeout (a migrated service) stops bootstrap before begin', async t => {
+    for (const shape of [{ memorySize: 1792 }, { timeout: 60 }]) {
+        const live = found => ({ ...found, vpc: VPC, ...shape });
+        const f = await fixture(t, 'bootstrap', { vpc: VPC });
+        const client = fakeClient(f.deployment, { readHook: live });
+        const { error, receipt } = await failedRun(f, client, 'FUNCTION_MISMATCH');
+        assert.match(error.message, /code mode/);
+        assert.ok(!client.calls.some(x => x.tool === 'lemon.deploy.begin@1'));
+        assert.equal(receipt.status, 'failed');
+        // code mode keeps the live values, and a config without the block is not checked (as before).
+        const g = await fixture(t, 'code', { vpc: VPC });
+        assert.equal((await execute(g, fakeClient(g.deployment, { readHook: live }))).status, 'completed');
+        const h = await fixture(t, 'bootstrap');
+        const bare = fakeClient(h.deployment, { readHook: found => ({ ...found, ...shape }) });
+        assert.equal((await execute(h, bare)).status, 'completed');
+    }
 });
 test('VPC a malformed vpc block is INVALID_INPUT in both modes', () => {
     const many = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix}-${String(i).padStart(8, '0')}`);

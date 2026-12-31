@@ -280,6 +280,15 @@ export function assertVpcMatch(found, vpc) {
     if (!sameVpc(found, vpc))
         fail('VPC_MISMATCH', 'Existing function runs in another VPC, or outside one; the VPC is not switched.');
 }
+//* v5 VPC: bootstrap sets the fixed memory size and timeout on a live function. One that runs with other values is
+//  a migrated service (deployed in code mode): stop before begin, as the role step no longer refuses the run.
+export function assertFunctionShape(found, shape) {
+    if (found.memorySize !== shape.memorySize || found.timeout !== shape.timeout)
+        fail(
+            'FUNCTION_MISMATCH',
+            'Existing function has another memory size or timeout than bootstrap sets; deploy a migrated service in code mode.',
+        );
+}
 function assertFunction(found, name, deployment) {
     const c = deployment.config;
     if (!found) {
@@ -691,12 +700,15 @@ export async function runDeployment(
         assertPolicy(policy.statements, c);
         if (vpc) assertVpcPolicy(policy.statements);
         const existing = [];
-        for (const f of targets) {
+        for (const [i, f] of targets.entries()) {
             const got = await record('function-preflight', 'lambda:GetFunctionConfiguration/ListTags', 'READ', s =>
                 client.readFunction(f.functionName, { signal: s }),
             );
             assertFunction(got.result, f.functionName, deployment);
-            if (vpc && got.result) assertVpcMatch(got.result, vpc);
+            if (vpc && got.result) {
+                assertVpcMatch(got.result, vpc);
+                assertFunctionShape(got.result, functionShapesOf(c)[i]);
+            }
             existing.push(got.result);
             got.step.status = 'succeeded';
             got.step.exists = Boolean(got.result);
