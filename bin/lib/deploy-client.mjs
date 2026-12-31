@@ -146,6 +146,17 @@ export async function createDeployClient(config, { credentials, fetchImpl = glob
                         role: found.Role,
                         state: found.State,
                         lastUpdateStatus: found.LastUpdateStatus,
+                        memorySize: found.MemorySize,
+                        timeout: found.Timeout,
+                        //* v5 VPC: the live VPC, only for a function in one (a function outside may answer empty lists).
+                        ...(found.VpcConfig?.SubnetIds?.length
+                            ? {
+                                  vpc: {
+                                      subnetIds: found.VpcConfig.SubnetIds,
+                                      securityGroupIds: found.VpcConfig.SecurityGroupIds ?? [],
+                                  },
+                              }
+                            : {}),
                         tags: tags.Tags ?? {},
                     };
                 });

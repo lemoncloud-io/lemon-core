@@ -14,6 +14,8 @@ import {
     hasWebsocket,
     //* v5 T47-12: the REST endpoint type used without a `restApi` block.
     REST_ENDPOINT_TYPE_DEFAULT,
+    //* v5 VPC: the VPC a bootstrap applies (undefined in code mode).
+    vpcOf,
 } from './deploy-plan.mjs';
 import { createReceipt } from './deploy-receipt.mjs';
 import { sha256 } from './pack-zip.mjs';
@@ -256,6 +258,36 @@ export function assertWebsocketPolicy(statements, base, c, apiId) {
     // the other statements must be exactly the pre-begin policy (the extra input changes nothing else).
     if (JSON.stringify(statements.filter(s => s !== extra[0])) !== JSON.stringify(base))
         fail('TARGET_MISMATCH', 'WebSocket policy changed statements other than the connection statement.', true);
+}
+//* v5 VPC: the Sid of the statement `resolve-policy` adds for `vpcNetworkInterfaces`.
+export const VPC_POLICY_SID = 'VpcNetworkInterfaces';
+//* v5 VPC: a deploy service without VPC support returns no such statement (stop before begin).
+export function assertVpcPolicy(statements) {
+    if (statements.filter(s => s.Sid === VPC_POLICY_SID).length !== 1)
+        fail(
+            'POLICY_MISSING',
+            'resolve-policy returned no VpcNetworkInterfaces statement; the deploy service lacks VPC support.',
+        );
+}
+//* v5 VPC: the function runs in exactly the configured subnets and security groups, in any order.
+const sameVpc = (found, vpc) => {
+    const text = v => JSON.stringify([[...(v?.subnetIds ?? [])].sort(), [...(v?.securityGroupIds ?? [])].sort()]);
+    return text(found?.vpc) === text(vpc);
+};
+//* v5 VPC: a live function must already run in the configured VPC, in any order (the deploy service refuses a
+//  switch only after the role is written, so stop before begin).
+export function assertVpcMatch(found, vpc) {
+    if (!sameVpc(found, vpc))
+        fail('VPC_MISMATCH', 'Existing function runs in another VPC, or outside one; the VPC is not switched.');
+}
+//* v5 VPC: bootstrap sets the fixed memory size and timeout on a live function. One that runs with other values is
+//  a migrated service (deployed in code mode): stop before begin, as the role step no longer refuses the run.
+export function assertFunctionShape(found, shape) {
+    if (found.memorySize !== shape.memorySize || found.timeout !== shape.timeout)
+        fail(
+            'FUNCTION_MISMATCH',
+            'Existing function has another memory size or timeout than bootstrap sets; deploy a migrated service in code mode.',
+        );
 }
 function assertFunction(found, name, deployment) {
     const c = deployment.config;
@@ -550,6 +582,55 @@ export async function runDeployment(
             method = 'GET';
         }
     };
+    //* v5 VPC: wait until the function a cut request created is `Active` in the configured VPC (5 minutes at most).
+    const settleVpcFunction = async (name, functionName, vpc) => {
+        const step = {
+            index: state.steps.length + 1,
+            name: `${name}-wait`,
+            tool: 'lambda:GetFunctionConfiguration/ListTags',
+            method: 'READ',
+            status: 'in-flight',
+            startedAt: new Date(now()).toISOString(),
+            deployId,
+            polls: 0,
+        };
+        state.steps.push(step);
+        await receipt.save();
+        const until = now() + 5 * 60 * 1000;
+        // the cut request can still run in the deploy service (30 s at most): no second request before it has ended.
+        const ended = now() + 30 * 1000;
+        let found;
+        for (;;) {
+            await pause(c.pollIntervalMs);
+            // one more read and the request sent again must start inside the wait and the round deadline.
+            if (signal?.aborted || now() + c.requestTimeoutMs > Math.min(until, deadline)) break;
+            // a read that fails is asked again; only an answer other than `Pending` ends the wait.
+            found = await bounded(s => client.readFunction(functionName, { signal: s })).catch(() => ({
+                state: 'Pending',
+            }));
+            step.polls++;
+            if (found?.state !== 'Pending' && !(found?.state === 'Active' && now() < ended)) break;
+        }
+        const settled = found?.state === 'Active' && sameVpc(found, vpc);
+        step.status = settled ? 'succeeded' : 'unknown';
+        step.functionState = found?.state ?? null;
+        step.durationMs = Math.max(0, now() - Date.parse(step.startedAt));
+        await receipt.save();
+        return settled;
+    };
+    //* v5 VPC: the first function of a new subnet / security-group pair outlives one request (the deploy service
+    //  answers within 30 s); wait for the function, then send the same input once more. Only for a function this
+    //  run creates: a live one may still be taking the update of the cut request.
+    const createVpcFunction = async (name, input) => {
+        try {
+            return await call(name, 'aws.lambda.ensure-function@1', input);
+        } catch (error) {
+            if (!['RESPONSE_UNKNOWN', 'REQUEST_UNKNOWN', 'TRANSPORT_UNKNOWN'].includes(error.code)) throw error;
+            state.steps.at(-1).retried = 'vpc-pending';
+            if (!(await settleVpcFunction(name, input.functionName, input.vpc))) throw error;
+            return call(name, 'aws.lambda.ensure-function@1', input);
+        }
+    };
     const checkOwnArn = (arn, service, resourcePrefix = '') => {
         identifier(arn, `${service} ARN`);
         if (
@@ -608,18 +689,26 @@ export async function runDeployment(
                 'NAMES_MISSING',
                 'resolve-names returned no websocketApiName; the deploy service lacks the WebSocket tools.',
             );
+        //* v5 VPC: a bootstrap `vpc` asks for the network-interface statement (older servers lack it).
+        const vpc = vpcOf(c);
         const policy = await call('policy', `${DEPLOY.toolNamespace}.resolve-policy@1`, {
             ...base,
             profile: DEPLOY.policyProfile,
             ...c.policy,
+            ...(vpc ? { vpcNetworkInterfaces: true } : {}),
         });
         assertPolicy(policy.statements, c);
+        if (vpc) assertVpcPolicy(policy.statements);
         const existing = [];
-        for (const f of targets) {
+        for (const [i, f] of targets.entries()) {
             const got = await record('function-preflight', 'lambda:GetFunctionConfiguration/ListTags', 'READ', s =>
                 client.readFunction(f.functionName, { signal: s }),
             );
             assertFunction(got.result, f.functionName, deployment);
+            if (vpc && got.result) {
+                assertVpcMatch(got.result, vpc);
+                assertFunctionShape(got.result, functionShapesOf(c)[i]);
+            }
             existing.push(got.result);
             got.step.status = 'succeeded';
             got.step.exists = Boolean(got.result);
@@ -728,6 +817,8 @@ export async function runDeployment(
                     ...base,
                     profile: DEPLOY.policyProfile,
                     ...c.policy,
+                    //* v5 VPC: the same input as the first policy, so only the connection statement differs.
+                    ...(vpc ? { vpcNetworkInterfaces: true } : {}),
                     websocketApiId: websocketApi.apiId,
                 });
                 assertWebsocketPolicy(wsPolicy.statements, policy.statements, c, websocketApi.apiId);
@@ -779,7 +870,8 @@ export async function runDeployment(
             //* v5 B47: every configured function (`socket-function` third, 512 MB / 300 s).
             const shapes = functionShapesOf(c);
             for (const [i, f] of targets.entries()) {
-                const out = await call(`${components[i]}-function`, 'aws.lambda.ensure-function@1', {
+                const name = `${components[i]}-function`;
+                const input = {
                     project: c.project,
                     ...(i ? { component: components[i] } : {}),
                     functionName: f.functionName,
@@ -788,10 +880,16 @@ export async function runDeployment(
                     handler: a.handler,
                     runtime: 'nodejs24.x',
                     ...shapes[i],
+                    //* v5 VPC: every function of the service runs in the configured VPC.
+                    ...(vpc ? { vpc } : {}),
                     environment,
                     environmentMode: 'merge',
                     ...verify,
-                });
+                };
+                const out =
+                    vpc && !existing[i]
+                        ? await createVpcFunction(name, input)
+                        : await call(name, 'aws.lambda.ensure-function@1', input);
                 checkOwnArn(out.functionArn, 'lambda', `function:${f.functionName}`);
                 functions.push(out);
             }

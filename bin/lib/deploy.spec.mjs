@@ -22,6 +22,7 @@ import {
     toolErrorFields,
     THROTTLE_RETRY_DELAYS_MS,
     RETRYABLE_TOOLS,
+    VPC_POLICY_SID,
 } from './deploy-runner.mjs';
 import { createDeployClient } from './deploy-client.mjs';
 import { main, parseDeployArgs } from '../lemon-lambda-deploy.mjs';
@@ -73,6 +74,11 @@ async function fixture(t, mode = 'code', patch = {}) {
     const deployment = await loadDeployment({ configFile, artifact: root });
     return { root, configFile, config, manifest, deployment, receiptDirectory: path.join(root, 'receipts') };
 }
+//* v5 VPC: the statement the fake `resolve-policy` adds for `vpcNetworkInterfaces: true` (the deploy service's Sid).
+const vpcStatementsOf = input =>
+    input.vpcNetworkInterfaces === true
+        ? [{ Sid: 'VpcNetworkInterfaces', Effect: 'Allow', Action: ['ec2:CreateNetworkInterface'], Resource: '*' }]
+        : [];
 const good = (tool, output) => ({
     http: 200,
     result: { tool: tool.split('@')[0], version: '1', status: 'succeeded', verified: true, output },
@@ -131,6 +137,7 @@ function fakeClient(d, { hook, readHook, putStatus = 200, issueUpload = false, a
                                 Action: ['sns:Publish'],
                                 Resource: arn('sns', 'lemon-templates-*'),
                             },
+                            ...vpcStatementsOf(i),
                         ],
                     });
                 case 'lemon.deploy.begin@1':
@@ -219,6 +226,8 @@ function fakeClient(d, { hook, readHook, putStatus = 200, issueUpload = false, a
                 role: `arn:aws:iam::${c.account}:role/lemon-templates-lambda-role-dev`,
                 state: 'Active',
                 lastUpdateStatus: 'Successful',
+                memorySize: 512,
+                timeout: name.endsWith('-lambda') ? 30 : 300,
                 tags: { 'deploy-managed': 'true' },
             };
             return readHook ? readHook(found, name) : found;
@@ -1622,6 +1631,7 @@ function websocketClient(d, { hook, names: namesPatch = {}, ...options } = {}) {
                                 Action: ['execute-api:ManageConnections'],
                                 Resource: ctx.arn('execute-api', `${i.websocketApiId}/${c.stage}/*/@connections/*`),
                             },
+                            ...vpcStatementsOf(i),
                         ],
                     });
                 case 'aws.apigatewayv2.ensure-websocket-api@1':
@@ -2027,4 +2037,325 @@ test('T47-12 a malformed restApi block is INVALID_INPUT in both modes', () => {
                 { code: 'INVALID_INPUT', message: /restApi/ },
                 `${mode} ${JSON.stringify(restApi)}`,
             );
+});
+
+//* ---- v5 VPC: VPC functions (`vpc` block) — the subnets / security groups of every bootstrap function ----
+//* v5 VPC: a sample block (documentation ids).
+const VPC = Object.freeze({
+    subnetIds: ['subnet-0123456789abcdef0', 'subnet-0fedcba9876543210'],
+    securityGroupIds: ['sg-0123456789abcdef0'],
+});
+//* v5 VPC: the example configs of the B47 snapshot, optionally with a `vpc` block.
+const vpcConfigs = vpc => [
+    ['bootstrap', { ...structuredClone(example), environmentFile: 'env.json', ...(vpc ? { vpc } : {}) }],
+    ['code', { ...codeConfig(), ...(vpc ? { vpc } : {}) }],
+];
+//* v5 VPC: the plan / calls / receipt digests (and the raw snapshot) of each mode, with or without the block.
+async function vpcSnapshots(root, vpc) {
+    const out = {};
+    for (const [mode, raw] of vpcConfigs(vpc)) {
+        const d = syntheticDeployment(raw);
+        const snap = await runSnapshot(d, path.join(root, `${mode}-${vpc ? 'vpc' : 'none'}`));
+        out[mode] = {
+            plan: digest(JSON.stringify(deploymentPlan(d), null, 2)),
+            calls: digest(snap.calls),
+            receipt: digest(snap.receipt),
+            snap,
+        };
+    }
+    return out;
+}
+//* v5 VPC: the inputs one tool got in a snapshot's calls.
+const inputsOf = (snap, tool) =>
+    JSON.parse(snap.calls)
+        .filter(r => r.tool === tool)
+        .map(r => r.input);
+test('VPC no vpc keeps plan, tool calls and receipt byte-identical (pre-B47 snapshot)', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'templates-deploy-vpc-'));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const none = await vpcSnapshots(root);
+    assert.deepEqual(
+        Object.fromEntries(
+            Object.entries(none).map(([m, d]) => [m, { plan: d.plan, calls: d.calls, receipt: d.receipt }]),
+        ),
+        PRE_B47_DIGESTS,
+    );
+    assert.ok(!/vpc/i.test(JSON.stringify(deploymentPlan(syntheticDeployment(vpcConfigs()[0][1])))));
+    assert.ok(!/vpc/i.test(none.bootstrap.snap.calls));
+});
+test('VPC bootstrap asks the policy for network interfaces and creates every function in the VPC; code mode ignores it', async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'templates-deploy-vpc-'));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const none = await vpcSnapshots(root);
+    const vpc = await vpcSnapshots(root, VPC);
+    // the one policy call carries the flag, both function calls carry the block; nothing else differs.
+    const [policy] = inputsOf(vpc.bootstrap.snap, 'lemon.deploy.resolve-policy@1');
+    assert.equal(policy.vpcNetworkInterfaces, true);
+    const functions = inputsOf(vpc.bootstrap.snap, 'aws.lambda.ensure-function@1');
+    assert.equal(functions.length, 2);
+    for (const input of functions) assert.deepEqual(input.vpc, VPC);
+    const role = inputsOf(vpc.bootstrap.snap, 'lemon.deploy.ensure-role@1')[0];
+    assert.equal(role.statements.filter(s => s.Sid === VPC_POLICY_SID).length, 1);
+    const bare = snap =>
+        JSON.parse(snap.calls).map(r => {
+            if (r.tool === 'lemon.deploy.resolve-policy@1') delete r.input.vpcNetworkInterfaces;
+            if (r.tool === 'aws.lambda.ensure-function@1') delete r.input.vpc;
+            if (r.tool === 'lemon.deploy.ensure-role@1')
+                r.input.statements = r.input.statements.filter(s => s.Sid !== VPC_POLICY_SID);
+            return r;
+        });
+    assert.deepEqual(bare(vpc.bootstrap.snap), bare(none.bootstrap.snap));
+    // the plan: the block, the policy flag, the step text and the limitation.
+    const p = deploymentPlan(syntheticDeployment(vpcConfigs(VPC)[0][1]));
+    assert.deepEqual(p.configuration.vpc, VPC);
+    assert.equal(p.configuration.policy.vpcNetworkInterfaces, true);
+    assert.ok(p.steps.includes('functions ×2 in VPC + verification'));
+    assert.ok(p.limitations.some(x => /no VPC is switched/.test(x)));
+    // code mode: plan, calls and receipt as without the block.
+    for (const k of ['plan', 'calls', 'receipt']) assert.equal(vpc.code[k], none.code[k], k);
+    // with `websocket`: both policy calls carry the flag and all three functions the block.
+    const f = await fixture(t, 'bootstrap', { ...SOCKETS(), vpc: VPC });
+    const client = websocketClient(f.deployment, { readHook: () => null });
+    assert.equal((await execute(f, client)).status, 'completed');
+    const find = tool => client.calls.filter(x => x.method === 'POST' && x.tool === tool).map(x => x.input);
+    assert.deepEqual(
+        find('lemon.deploy.resolve-policy@1').map(i => i.vpcNetworkInterfaces),
+        [true, true],
+    );
+    assert.deepEqual(
+        find('aws.lambda.ensure-function@1').map(i => i.vpc),
+        [VPC, VPC, VPC],
+    );
+});
+test('VPC a bootstrap stops before begin when the policy has no VpcNetworkInterfaces statement', async t => {
+    const stale = r =>
+        r.tool === 'lemon.deploy.resolve-policy@1' && r.input.vpcNetworkInterfaces
+            ? { ...r, input: { ...r.input, vpcNetworkInterfaces: undefined } }
+            : undefined;
+    const f = await fixture(t, 'bootstrap', { vpc: VPC });
+    let inner = false;
+    const client = fakeClient(f.deployment, {
+        readHook: () => null,
+        // a deploy service without VPC support: the input is ignored, so no statement comes back.
+        hook: async r => {
+            const old = inner ? undefined : stale(r);
+            if (!old) return undefined;
+            inner = true;
+            const got = await client.request(old);
+            inner = false;
+            client.calls.pop();
+            return got;
+        },
+    });
+    const { error, receipt } = await failedRun(f, client, 'POLICY_MISSING');
+    assert.match(error.message, /VPC support/);
+    assert.ok(!client.calls.some(x => x.tool === 'lemon.deploy.begin@1'));
+    assert.equal(receipt.status, 'failed');
+    // code mode does not ask for the statement, so the same service completes.
+    const g = await fixture(t, 'code', { vpc: VPC });
+    const code = fakeClient(g.deployment);
+    assert.equal((await execute(g, code)).status, 'completed');
+    assert.ok(!/vpc/i.test(JSON.stringify(code.calls.map(x => x.input ?? null))));
+});
+test('VPC a live function in another VPC, or outside one, stops before begin; the same VPC in any order passes', async t => {
+    for (const live of [undefined, { ...VPC, securityGroupIds: ['sg-0fedcba9876543210'] }, { ...VPC, subnetIds: [] }]) {
+        const f = await fixture(t, 'bootstrap', { vpc: VPC });
+        const client = fakeClient(f.deployment, { readHook: found => ({ ...found, ...(live ? { vpc: live } : {}) }) });
+        const { error, receipt } = await failedRun(f, client, 'VPC_MISMATCH');
+        assert.match(error.message, /not switched/);
+        assert.ok(!client.calls.some(x => x.tool === 'lemon.deploy.begin@1'));
+        assert.equal(receipt.status, 'failed');
+    }
+    const same = { subnetIds: [...VPC.subnetIds].reverse(), securityGroupIds: [...VPC.securityGroupIds] };
+    const f = await fixture(t, 'bootstrap', { vpc: VPC });
+    const client = fakeClient(f.deployment, { readHook: found => ({ ...found, vpc: same }) });
+    assert.equal((await execute(f, client)).status, 'completed');
+    // without the block a live VPC function is not checked here (the deploy service keeps its VPC).
+    const g = await fixture(t, 'bootstrap');
+    const bare = fakeClient(g.deployment, { readHook: found => ({ ...found, vpc: same }) });
+    assert.equal((await execute(g, bare)).status, 'completed');
+    assert.ok(!/vpc/i.test(JSON.stringify(bare.calls.map(x => x.input ?? null))));
+});
+test('VPC a live function with another memory size or timeout (a migrated service) stops bootstrap before begin', async t => {
+    for (const shape of [{ memorySize: 1792 }, { timeout: 60 }]) {
+        const live = found => ({ ...found, vpc: VPC, ...shape });
+        const f = await fixture(t, 'bootstrap', { vpc: VPC });
+        const client = fakeClient(f.deployment, { readHook: live });
+        const { error, receipt } = await failedRun(f, client, 'FUNCTION_MISMATCH');
+        assert.match(error.message, /code mode/);
+        assert.ok(!client.calls.some(x => x.tool === 'lemon.deploy.begin@1'));
+        assert.equal(receipt.status, 'failed');
+        // code mode keeps the live values, and a config without the block is not checked (as before).
+        const g = await fixture(t, 'code', { vpc: VPC });
+        assert.equal((await execute(g, fakeClient(g.deployment, { readHook: live }))).status, 'completed');
+        const h = await fixture(t, 'bootstrap');
+        const bare = fakeClient(h.deployment, { readHook: found => ({ ...found, ...shape }) });
+        assert.equal((await execute(h, bare)).status, 'completed');
+    }
+});
+test('VPC a malformed vpc block is INVALID_INPUT in both modes', () => {
+    const many = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix}-${String(i).padStart(8, '0')}`);
+    for (const vpc of [
+        null,
+        'subnet-0123456789abcdef0',
+        [],
+        {},
+        { subnetIds: VPC.subnetIds },
+        { securityGroupIds: VPC.securityGroupIds },
+        { ...VPC, subnetIds: [] },
+        { ...VPC, securityGroupIds: [] },
+        { ...VPC, subnetIds: 'subnet-0123456789abcdef0' },
+        { ...VPC, subnetIds: ['sg-0123456789abcdef0'] },
+        { ...VPC, subnetIds: ['subnet-XYZ'] },
+        { ...VPC, securityGroupIds: ['subnet-0123456789abcdef0'] },
+        { ...VPC, securityGroupIds: [1] },
+        { ...VPC, subnetIds: [VPC.subnetIds[0], VPC.subnetIds[0]] },
+        { ...VPC, subnetIds: many('subnet', 17) },
+        { ...VPC, securityGroupIds: many('sg', 6) },
+        { ...VPC, vpcId: 'vpc-0123456789abcdef0' },
+    ])
+        for (const [mode, raw] of vpcConfigs())
+            assert.throws(
+                () => validateConfig({ ...raw, vpc }),
+                { code: 'INVALID_INPUT', message: /vpc/ },
+                `${mode} ${JSON.stringify(vpc)}`,
+            );
+    // the limits themselves are accepted, and the lists come back as copies.
+    const full = { subnetIds: many('subnet', 16), securityGroupIds: many('sg', 5) };
+    const c = validateConfig({ ...vpcConfigs()[0][1], vpc: full });
+    assert.deepEqual(c.vpc, full);
+    assert.notEqual(c.vpc.subnetIds, full.subnetIds);
+});
+//* v5 VPC: the answer of a request that outlived the deploy service (API Gateway cuts it; the envelope is unknown).
+const cutRequest = () => ({ http: 504, result: { message: 'Endpoint request timed out' } });
+//* v5 VPC: a deploy service whose first `ensure-function` request is cut, and the function Lambda then reports.
+const cutClient = (d, live) => {
+    let cuts = 0,
+        reads = 0;
+    return fakeClient(d, {
+        hook: r => (r.tool === 'aws.lambda.ensure-function@1' && !cuts++ ? cutRequest() : undefined),
+        // the two preflight reads find no function; every later read is the function the cut request created.
+        readHook: found => (reads++ < 2 ? null : live(found, reads - 2)),
+    });
+};
+const functionCalls = client => client.calls.filter(x => x.tool === 'aws.lambda.ensure-function@1');
+test('VPC a function request cut while the first function is Pending waits, then sends the same input once more', async t => {
+    const f = await fixture(t, 'bootstrap', { vpc: VPC });
+    const client = cutClient(f.deployment, (found, n) => ({ ...found, vpc: VPC, state: n < 3 ? 'Pending' : 'Active' }));
+    const sleeps = [];
+    const clock = movableClock();
+    const result = await execute(f, client, {
+        now: clock.now,
+        sleep: async ms => (sleeps.push(ms), clock.jump(ms)),
+    });
+    assert.equal(result.status, 'completed');
+    const calls = functionCalls(client);
+    assert.deepEqual(
+        calls.map(x => x.input.functionName),
+        ['lemon-templates-api-dev-lambda', 'lemon-templates-api-dev-lambda', 'lemon-templates-api-dev-backend'],
+    );
+    assert.deepEqual(calls[1].input, calls[0].input);
+    assert.deepEqual(sleeps.slice(0, 3), [2000, 2000, 2000]);
+    const receipt = JSON.parse(await readFile(result.receipt, 'utf8'));
+    const steps = receipt.steps.filter(s => s.name.startsWith('lambda-function'));
+    assert.deepEqual(
+        steps.map(s => [s.name, s.status, s.retried, s.polls, s.functionState]),
+        [
+            ['lambda-function', 'unknown', 'vpc-pending', undefined, undefined],
+            // `Active` at the third read (6 s); the cut request can run for 30 s, so the wait goes on until then.
+            ['lambda-function-wait', 'succeeded', undefined, 15, 'Active'],
+            ['lambda-function', 'succeeded', undefined, undefined, undefined],
+        ],
+    );
+    assert.equal(receipt.status, 'completed');
+    // a read that fails during the wait is asked again.
+    const g = await fixture(t, 'bootstrap', { vpc: VPC });
+    const flaky = cutClient(g.deployment, (found, n) => {
+        if (n === 2) throw Error('read failed');
+        return { ...found, vpc: VPC, state: n < 4 ? 'Pending' : 'Active' };
+    });
+    const later = movableClock();
+    assert.equal((await execute(g, flaky, { now: later.now, sleep: async ms => later.jump(ms) })).status, 'completed');
+    assert.equal(functionCalls(flaky).length, 3);
+});
+test('VPC a function still Pending after five minutes keeps the unknown outcome and leaves the round open', async t => {
+    const f = await fixture(t, 'bootstrap', { vpc: VPC });
+    const client = cutClient(f.deployment, found => ({ ...found, vpc: VPC, state: 'Pending' }));
+    const clock = movableClock();
+    const { error, receipt } = await failedRun(f, client, 'RESPONSE_UNKNOWN', {
+        now: clock.now,
+        sleep: async ms => clock.jump(ms),
+    });
+    assert.equal(error.exitCode, 3);
+    assert.equal(functionCalls(client).length, 1);
+    assert.ok(!client.calls.some(x => x.tool === 'lemon.deploy.end@1'));
+    const wait = receipt.steps.find(s => s.name === 'lambda-function-wait');
+    assert.equal(wait.status, 'unknown');
+    // 5 minutes less one request (35 s), polled every 2 s.
+    assert.equal(wait.polls, 132);
+    assert.equal(wait.functionState, 'Pending');
+    assert.equal(receipt.status, 'unknown');
+});
+test('VPC a cut request is not sent again for a missing or Failed function, or one in another VPC', async t => {
+    for (const [live, functionState, reads] of [
+        [() => null, null, 3],
+        [found => ({ ...found, vpc: VPC, state: 'Failed' }), 'Failed', 3],
+        // `Active` is read until the cut request has ended (30 s, 15 reads), then compared with the config.
+        [found => ({ ...found, state: 'Active' }), 'Active', 17],
+        [
+            found => ({ ...found, vpc: { ...VPC, securityGroupIds: ['sg-0fedcba9876543210'] }, state: 'Active' }),
+            'Active',
+            17,
+        ],
+    ]) {
+        const f = await fixture(t, 'bootstrap', { vpc: VPC });
+        const client = cutClient(f.deployment, live);
+        const clock = movableClock();
+        const { receipt } = await failedRun(f, client, 'RESPONSE_UNKNOWN', {
+            now: clock.now,
+            sleep: async ms => clock.jump(ms),
+        });
+        assert.equal(functionCalls(client).length, 1);
+        assert.equal(client.reads.length, reads);
+        const wait = receipt.steps.find(s => s.name === 'lambda-function-wait');
+        assert.deepEqual([wait.status, wait.functionState], ['unknown', functionState]);
+    }
+});
+test('VPC a cut request is not waited for without the vpc block, for a live function, nor in code mode', async t => {
+    const live = found => ({ ...found, vpc: VPC, state: 'Active' });
+    // a function that lived before the run may still be taking the update of the cut request.
+    const h = await fixture(t, 'bootstrap', { vpc: VPC });
+    let once = 0;
+    const lived = fakeClient(h.deployment, {
+        hook: r => (r.tool === 'aws.lambda.ensure-function@1' && !once++ ? cutRequest() : undefined),
+        readHook: live,
+    });
+    const known = await failedRun(h, lived, 'RESPONSE_UNKNOWN');
+    assert.equal(functionCalls(lived).length, 1);
+    assert.equal(lived.reads.length, 2);
+    assert.ok(!known.receipt.steps.some(s => s.name.endsWith('-wait') || s.retried));
+    // a known tool failure is not a cut request.
+    const k = await fixture(t, 'bootstrap', { vpc: VPC });
+    const failing = fakeClient(k.deployment, {
+        hook: r =>
+            r.tool === 'aws.lambda.ensure-function@1' ? failedTool(r.tool, 'role cannot be assumed') : undefined,
+        readHook: () => null,
+    });
+    await failedRun(k, failing, 'TOOL_FAILED');
+    assert.equal(functionCalls(failing).length, 1);
+    assert.equal(failing.reads.length, 2);
+    const f = await fixture(t, 'bootstrap');
+    const bare = cutClient(f.deployment, live);
+    const { receipt } = await failedRun(f, bare, 'RESPONSE_UNKNOWN');
+    assert.equal(functionCalls(bare).length, 1);
+    assert.equal(bare.reads.length, 2);
+    assert.ok(!receipt.steps.some(s => s.name.endsWith('-wait') || s.retried));
+    const g = await fixture(t, 'code', { vpc: VPC });
+    let cuts = 0;
+    const code = fakeClient(g.deployment, {
+        hook: r => (r.tool === 'aws.lambda.ensure-function@1' && !cuts++ ? cutRequest() : undefined),
+    });
+    await failedRun(g, code, 'RESPONSE_UNKNOWN');
+    assert.equal(functionCalls(code).length, 1);
+    assert.equal(code.reads.length, 2);
 });
